@@ -13,16 +13,19 @@ export const Navbar: React.FC = () => {
   const displayName = profile?.full_name || (user?.user_metadata?.full_name as string) || user?.email?.split('@')[0] || 'User';
 
   // Navigation items based on role
-  const navItems = [
-    { to: '/home', label: 'Home' },
-    { to: '/menu', label: 'Weekly Menu' },
-    { to: '/attendance', label: "Tomorrow's Attendance" },
-    { to: '/history', label: 'My Impact' },
-    ...(isManager ? [
-      { to: '/dashboard', label: 'Dashboard' },
-      { to: '/admin/menu', label: 'Menu Editor' },
-    ] : []),
-  ];
+  const navItems = isManager
+    ? [
+        { to: '/home', label: 'Home' },
+        { to: '/menu', label: 'Weekly Menu' },
+        { to: '/dashboard', label: 'Dashboard' },
+        { to: '/admin/menu', label: 'Menu Editor' },
+      ]
+    : [
+        { to: '/home', label: 'Home' },
+        { to: '/menu', label: 'Weekly Menu' },
+        { to: '/attendance', label: "Tomorrow's Attendance" },
+        { to: '/history', label: 'My Impact' },
+      ];
 
   return (
     <header className="sticky top-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 transition-colors">

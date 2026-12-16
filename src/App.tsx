@@ -1,6 +1,6 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
-import { AuthProvider } from './context/AuthContext';
+import { AuthProvider, useAuth } from './context/AuthContext';
 import { DataProvider } from './context/DataContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { Navbar } from './components/Navbar';
@@ -18,7 +18,29 @@ import { AdminMenuPage } from './pages/AdminMenuPage';
 
 const AppLayout: React.FC = () => {
   const location = useLocation();
-  const isWelcomePage = location.pathname === '/';
+  const { isAuthenticated, loading } = useAuth();
+  const [displayLocation, setDisplayLocation] = useState(location);
+  const [transitionStage, setTransitionStage] = useState<'fadeIn' | 'fadeOut'>('fadeIn');
+
+  useEffect(() => {
+    if (location.pathname !== displayLocation.pathname) {
+      // Immediately switch if redirecting signed-in user away from '/'
+      if (displayLocation.pathname === '/' && isAuthenticated) {
+        setDisplayLocation(location);
+        setTransitionStage('fadeIn');
+        return;
+      }
+
+      setTransitionStage('fadeOut');
+      const timer = setTimeout(() => {
+        setDisplayLocation(location);
+        setTransitionStage('fadeIn');
+      }, 260);
+      return () => clearTimeout(timer);
+    }
+  }, [location, displayLocation, isAuthenticated]);
+
+  const isWelcomePage = displayLocation.pathname === '/';
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col transition-colors selection:bg-orange-600 selection:text-white">
@@ -29,13 +51,20 @@ const AppLayout: React.FC = () => {
       <Navbar />
 
       {/* Main Viewport */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-8">
-        <Routes>
-          {/* Welcome explainer page */}
-          <Route path="/" element={<WelcomePage />} />
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-8 relative z-10">
+        <div
+          key={displayLocation.pathname}
+          className={transitionStage === 'fadeIn' ? 'animate-page-fade-in' : 'animate-page-fade-out'}
+        >
+          <Routes location={displayLocation}>
+            {/* Welcome explainer page - skipped if user is already signed in */}
+            <Route
+              path="/"
+              element={!loading && isAuthenticated ? <Navigate to="/home" replace /> : <WelcomePage />}
+            />
 
-          {/* Home page (accessible without login) */}
-          <Route path="/home" element={<HomePage />} />
+            {/* Home page (accessible without login) */}
+            <Route path="/home" element={<HomePage />} />
 
           {/* Authentication page */}
           <Route path="/auth" element={<AuthPage />} />
@@ -47,7 +76,7 @@ const AppLayout: React.FC = () => {
           <Route
             path="/attendance"
             element={
-              <ProtectedRoute allowedRoles={['hosteler', 'mess_manager']}>
+              <ProtectedRoute allowedRoles={['hosteler']}>
                 <AttendancePage />
               </ProtectedRoute>
             }
@@ -57,7 +86,7 @@ const AppLayout: React.FC = () => {
           <Route
             path="/history"
             element={
-              <ProtectedRoute allowedRoles={['hosteler', 'mess_manager']}>
+              <ProtectedRoute allowedRoles={['hosteler']}>
                 <HistoryPage />
               </ProtectedRoute>
             }
@@ -86,23 +115,8 @@ const AppLayout: React.FC = () => {
           {/* Fallback to /home */}
           <Route path="*" element={<Navigate to="/home" replace />} />
         </Routes>
+        </div>
       </main>
-
-      {/* Footer - only shown after Get Started */}
-      {!isWelcomePage && (
-        <footer className="border-t border-slate-200 dark:border-slate-800 py-6 text-center text-xs text-slate-500 dark:text-slate-400 bg-white dark:bg-slate-900 mt-auto">
-          <div className="max-w-7xl mx-auto px-6 flex flex-col sm:flex-row items-center justify-between gap-4">
-            <div className="flex items-center gap-2">
-              <span className="font-semibold text-slate-800 dark:text-slate-200">FoodPrint</span>
-              <span>·</span>
-              <span>Zero Food Waste Hostel Mess Management System</span>
-            </div>
-            <div className="font-mono text-[11px] text-slate-400">
-              Cutoff Rule: Locked at 8:00 PM IST (Asia/Kolkata) on Day D-1
-            </div>
-          </div>
-        </footer>
-      )}
     </div>
   );
 };

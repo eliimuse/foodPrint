@@ -50,13 +50,14 @@ async function fetchOrCreateProfile(
       .maybeSingle();
 
     if (existing && !selectError) {
+      const resolvedRoom = existing.room_no || existing.room_number || fallbackRoomNo;
       return {
         id: existing.id,
         email: existing.email || supabaseUser.email || '',
         full_name: existing.full_name || fallbackFullName,
         role: (existing.role as UserRole) || fallbackRole,
-        room_number: existing.room_number || fallbackRoomNo,
-        room_no: existing.room_number || fallbackRoomNo,
+        room_number: resolvedRoom,
+        room_no: resolvedRoom,
         hostel_block: existing.hostel_block || fallbackHostelBlock,
         created_at: existing.created_at,
       };
@@ -65,10 +66,9 @@ async function fetchOrCreateProfile(
     // 2. Profile missing (trigger not configured or not yet fired) -> Fallback client-side creation
     const profileToInsert = {
       id: supabaseUser.id,
-      email: supabaseUser.email || '',
       full_name: fallbackFullName,
       role: fallbackRole,
-      room_number: fallbackRoomNo,
+      room_no: fallbackRoomNo,
       hostel_block: fallbackHostelBlock,
     };
 
@@ -79,13 +79,14 @@ async function fetchOrCreateProfile(
       .maybeSingle();
 
     if (inserted && !insertError) {
+      const resolvedRoom = inserted.room_no || inserted.room_number || fallbackRoomNo;
       return {
         id: inserted.id,
         email: inserted.email || supabaseUser.email || '',
         full_name: inserted.full_name,
         role: inserted.role as UserRole,
-        room_number: inserted.room_number,
-        room_no: inserted.room_number,
+        room_number: resolvedRoom,
+        room_no: resolvedRoom,
         hostel_block: inserted.hostel_block,
         created_at: inserted.created_at,
       };
@@ -171,6 +172,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       subscription.unsubscribe();
     };
   }, []);
+
+  // Re-sync profile role from Supabase when user returns to the tab
+  useEffect(() => {
+    if (!user) return;
+    const syncOnFocus = () => {
+      if (document.visibilityState === 'visible') {
+        fetchOrCreateProfile(user).then((prof) => setProfile(prof));
+      }
+    };
+    window.addEventListener('focus', syncOnFocus);
+    document.addEventListener('visibilitychange', syncOnFocus);
+    return () => {
+      window.removeEventListener('focus', syncOnFocus);
+      document.removeEventListener('visibilitychange', syncOnFocus);
+    };
+  }, [user]);
 
   const refreshProfile = async (): Promise<UserProfile | null> => {
     if (!user) return null;

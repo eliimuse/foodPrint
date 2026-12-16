@@ -1,7 +1,7 @@
 import React from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { ManagerDashboard } from '../components/ManagerDashboard';
-import { ArrowLeft, LayoutDashboard, Utensils, ClipboardCheck, BarChart3 } from 'lucide-react';
+import { ArrowLeft, Utensils } from 'lucide-react';
 
 export const DashboardPage: React.FC = () => {
   const navigate = useNavigate();
@@ -25,10 +25,6 @@ export const DashboardPage: React.FC = () => {
             <Utensils className="w-3.5 h-3.5 text-orange-600" />
             <span>Manage Weekly Menu</span>
           </Link>
-          <div className="flex items-center gap-1.5 text-xs text-orange-600 dark:text-orange-400 font-semibold pl-2">
-            <LayoutDashboard className="w-4 h-4" />
-            <span>Mess Supervisor Console</span>
-          </div>
         </div>
       </div>
 

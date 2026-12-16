@@ -1,8 +1,21 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import { getDayOfWeek, getTodayIST, getTomorrowIST, isCutoffPassed } from '../lib/istTime';
+import {
+  AttendanceOverrideMode,
+  addDays,
+  getDayOfWeek,
+  getEffectiveCutoffStatus,
+  getTodayIST,
+  getTomorrowIST,
+  getWeekStartMonday,
+} from '../lib/istTime';
 import { checkSupabaseHealth, supabase, SupabaseHealth } from '../lib/supabase';
+import { syncOutdatedMenuToCurrentWeek } from '../lib/menuService';
+import { deduplicateMenuItems } from '../lib/menuUtils';
 import { ConsumptionLog, DayOfWeek, MealAttendance, MealType, MenuItem } from '../types';
 import { useAuth } from './AuthContext';
+
+const ATTENDANCE_OVERRIDE_STORAGE_KEY = 'foodprint_attendance_override_v1';
+const ATTENDANCE_OVERRIDE_CHANNEL = 'foodprint_attendance_override_channel';
 
 interface DataContextType {
   menuItems: MenuItem[];
@@ -11,7 +24,9 @@ interface DataContextType {
   supabaseHealth: SupabaseHealth;
   simulatedOffsetMinutes: number;
   setSimulatedOffsetMinutes: (offset: number) => void;
-  toggleSimulateLockedCutoff: () => void;
+  attendanceOverride: AttendanceOverrideMode;
+  setAttendanceOverride: (mode: AttendanceOverrideMode) => Promise<{ success: boolean; error?: string }>;
+  toggleSimulateLockedCutoff: () => Promise<{ success: boolean; error?: string }>;
   isLoading: boolean;
   supabaseMenuCount: number;
   
@@ -207,18 +222,12 @@ const SEED_TEMPLATE_DISHES: Omit<MenuItem, 'id'>[] = [
   { day_of_week: 'Sunday', meal_type: 'dinner', category: 'side', dish_name: 'Yellow Moong Dal', is_veg: true, prep_grams_per_person: 140 },
 ];
 
-// Helper to calculate upcoming date for a day of week
+// Helper to calculate the date for a weekday within the current Mon–Sun week
 function getDateForWeekday(targetWeekday: DayOfWeek): string {
   const days: DayOfWeek[] = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
-  const today = getTodayIST();
-  const currentWeekday = getDayOfWeek(today);
-  const currentIdx = days.indexOf(currentWeekday);
+  const weekStart = getWeekStartMonday(getTodayIST());
   const targetIdx = days.indexOf(targetWeekday);
-  let diff = targetIdx - currentIdx;
-  if (diff < 0) diff += 7;
-  const d = new Date(today);
-  d.setDate(d.getDate() + diff);
-  return d.toISOString().split('T')[0];
+  return addDays(weekStart, targetIdx >= 0 ? targetIdx : 0);
 }
 
 const DataContext = createContext<DataContextType | undefined>(undefined);
@@ -243,7 +252,103 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   });
 
   const [simulatedOffsetMinutes, setSimulatedOffsetMinutes] = useState<number>(0);
+  const [attendanceOverride, setAttendanceOverrideState] = useState<AttendanceOverrideMode>(() => {
+    try {
+      const raw = localStorage.getItem(ATTENDANCE_OVERRIDE_STORAGE_KEY);
+      if (!raw) return 'auto';
+      const parsed = JSON.parse(raw);
+      const today = getTodayIST(0);
+      if (parsed?.date === today && (parsed?.mode === 'open' || parsed?.mode === 'locked' || parsed?.mode === 'auto')) {
+        return parsed.mode;
+      }
+      return 'auto';
+    } catch {
+      return 'auto';
+    }
+  });
   const [isLoading, setIsLoading] = useState<boolean>(true);
+
+  const setAttendanceOverride = async (
+    mode: AttendanceOverrideMode
+  ): Promise<{ success: boolean; error?: string }> => {
+    setAttendanceOverrideState(mode);
+    const payload = { mode, date: getTodayIST(0) };
+    try {
+      localStorage.setItem(ATTENDANCE_OVERRIDE_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore storage errors
+    }
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        const ch = new BroadcastChannel(ATTENDANCE_OVERRIDE_CHANNEL);
+        ch.postMessage(payload);
+        ch.close();
+      }
+    } catch {
+      // ignore BroadcastChannel errors
+    }
+
+    // Persist to Supabase app_settings so all hostelers & Postgres trigger see it immediately
+    const { error } = await supabase
+      .from('app_settings')
+      .upsert(
+        {
+          key: 'attendance_window',
+          value: payload,
+          updated_at: new Date().toISOString(),
+          ...(user?.id ? { updated_by: user.id } : {}),
+        },
+        { onConflict: 'key' }
+      );
+
+    if (error) {
+      console.warn('Supabase app_settings upsert error:', error.message);
+      return { success: false, error: error.message };
+    }
+    return { success: true };
+  };
+
+  // Sync manager open/close override across open tabs and user sessions in the same browser
+  useEffect(() => {
+    const applyPayload = (rawPayload: any) => {
+      const today = getTodayIST(0);
+      if (rawPayload?.date === today && (rawPayload?.mode === 'open' || rawPayload?.mode === 'locked' || rawPayload?.mode === 'auto')) {
+        setAttendanceOverrideState(rawPayload.mode);
+      } else {
+        setAttendanceOverrideState('auto');
+      }
+    };
+
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== ATTENDANCE_OVERRIDE_STORAGE_KEY) return;
+      if (!e.newValue) {
+        setAttendanceOverrideState('auto');
+        return;
+      }
+      try {
+        applyPayload(JSON.parse(e.newValue));
+      } catch {
+        // ignore parse errors
+      }
+    };
+
+    window.addEventListener('storage', onStorage);
+
+    let channel: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        channel = new BroadcastChannel(ATTENDANCE_OVERRIDE_CHANNEL);
+        channel.onmessage = (event) => applyPayload(event.data);
+      }
+    } catch {
+      // ignore BroadcastChannel errors
+    }
+
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      channel?.close();
+    };
+  }, []);
 
   // Directly fetch menu items and attendance from Supabase project
   const refreshData = async () => {
@@ -281,8 +386,29 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
           };
         });
 
-        setMenuItems(mapped);
-        localStorage.setItem('foodprint_supabase_menu_items', JSON.stringify(mapped));
+        let finalMapped = mapped;
+
+        // If a mess_manager loads the app and the current Mon–Sun week has no rows yet,
+        // automatically update outdated menu_items.menu_date in Supabase to the current week.
+        const currentWeekStart = getWeekStartMonday(getTodayIST());
+        const currentWeekEnd = addDays(currentWeekStart, 6);
+        const hasCurrentWeekItems = mapped.some(
+          (item) =>
+            item.menu_date &&
+            item.menu_date >= currentWeekStart &&
+            item.menu_date <= currentWeekEnd
+        );
+
+        if (role === 'mess_manager' && mapped.length > 0 && !hasCurrentWeekItems) {
+          const syncRes = await syncOutdatedMenuToCurrentWeek(currentWeekStart);
+          if (syncRes.synced && syncRes.persistedCount > 0) {
+            const updatedById = new Map(syncRes.items.map((item) => [item.id, item]));
+            finalMapped = mapped.map((item) => updatedById.get(item.id) || item);
+          }
+        }
+
+        setMenuItems(finalMapped);
+        localStorage.setItem('foodprint_supabase_menu_items', JSON.stringify(finalMapped));
         setSupabaseHealth((prev) => ({
           ...prev,
           isConnected: true,
@@ -292,9 +418,13 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }));
       }
 
-      // 2. Fetch attendance from Supabase (checking 'attendance' first, then 'meal_attendance')
+      // 2. Fetch attendance from Supabase (checking 'attendance' first with dish joins, then 'meal_attendance')
       let attData: any[] | null = null;
-      const { data: att1, error: err1 } = await supabase.from('attendance').select('*');
+      const { data: att1, error: err1 } = await supabase
+        .from('attendance')
+        .select(
+          'id, user_id, meal_date, meal_type, is_attending, staple_item_id, side_item_id, submitted_at, staple:staple_item_id(id, dish_name), side:side_item_id(id, dish_name)'
+        );
       if (!err1 && att1) {
         attData = att1;
       } else {
@@ -303,20 +433,24 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       if (attData) {
-        const mappedAttendance: MealAttendance[] = attData.map((r: any) => ({
-          id: String(r.id),
-          user_id: r.user_id,
-          target_date: r.meal_date || r.target_date,
-          not_eating_tomorrow: r.not_eating_tomorrow || (r.is_attending === false),
-          meal_type: r.meal_type as MealType,
-          attending: r.is_attending !== undefined ? Boolean(r.is_attending) : Boolean(r.attending),
-          selected_staple_id: r.staple_item_id || r.selected_staple_id || null,
-          selected_side_id: r.side_item_id || r.selected_side_id || null,
-          staple_name: r.staple_name || '',
-          side_name: r.side_name || '',
-          submitted_at: r.submitted_at || new Date().toISOString(),
-          updated_at: r.updated_at,
-        }));
+        const mappedAttendance: MealAttendance[] = attData.map((r: any) => {
+          const stapleRel = Array.isArray(r.staple) ? r.staple[0] : r.staple;
+          const sideRel = Array.isArray(r.side) ? r.side[0] : r.side;
+          return {
+            id: String(r.id),
+            user_id: r.user_id,
+            target_date: r.meal_date || r.target_date,
+            not_eating_tomorrow: r.not_eating_tomorrow || r.is_attending === false,
+            meal_type: r.meal_type as MealType,
+            attending: r.is_attending !== undefined ? Boolean(r.is_attending) : Boolean(r.attending),
+            selected_staple_id: r.staple_item_id || r.selected_staple_id || null,
+            selected_side_id: r.side_item_id || r.selected_side_id || null,
+            staple_name: stapleRel?.dish_name || r.staple_name || '',
+            side_name: sideRel?.dish_name || r.side_name || '',
+            submitted_at: r.submitted_at || new Date().toISOString(),
+            updated_at: r.updated_at,
+          };
+        });
         setAttendanceRecords(mappedAttendance);
       }
 
@@ -324,6 +458,42 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const { data: remoteLogs } = await supabase.from('consumption_logs').select('*');
       if (remoteLogs && remoteLogs.length > 0) {
         setConsumptionLogs(remoteLogs);
+      }
+      // 4. Sync manager attendance override from Supabase app_settings
+      const { data: settingRow, error: settingErr } = await supabase
+        .from('app_settings')
+        .select('value')
+        .eq('key', 'attendance_window')
+        .maybeSingle();
+
+      if (!settingErr) {
+        const val = settingRow?.value as any;
+        const today = getTodayIST(0);
+        if (
+          val?.date === today &&
+          (val?.mode === 'open' || val?.mode === 'locked' || val?.mode === 'auto')
+        ) {
+          setAttendanceOverrideState(val.mode);
+          try {
+            localStorage.setItem(
+              ATTENDANCE_OVERRIDE_STORAGE_KEY,
+              JSON.stringify({ mode: val.mode, date: today })
+            );
+          } catch {
+            // ignore
+          }
+        } else if (role === 'mess_manager' && attendanceOverride !== 'auto') {
+          // Push active local manager override up to Supabase if DB row was missing/stale
+          await supabase.from('app_settings').upsert(
+            {
+              key: 'attendance_window',
+              value: { mode: attendanceOverride, date: today },
+              updated_at: new Date().toISOString(),
+              ...(user?.id ? { updated_by: user.id } : {}),
+            },
+            { onConflict: 'key' }
+          );
+        }
       }
     } catch (err: any) {
       console.warn('refreshData caught exception:', err?.message);
@@ -337,14 +507,49 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     refreshData();
   }, [user?.id, role]);
 
-  // Toggle cutoff simulation: jump past 8:00 PM IST or back to normal
-  const toggleSimulateLockedCutoff = () => {
-    if (simulatedOffsetMinutes === 0) {
-      // Advance by +8 hours so it passes 8:00 PM IST
-      setSimulatedOffsetMinutes(480);
-    } else {
-      setSimulatedOffsetMinutes(0);
-    }
+  // Re-sync attendance_window setting when returning to the tab
+  useEffect(() => {
+    const syncSettingOnFocus = async () => {
+      if (document.visibilityState !== 'visible') return;
+      const { data: settingRow, error } = await supabase
+        .from('app_settings')
+        .select('value')
+        .eq('key', 'attendance_window')
+        .maybeSingle();
+
+      if (!error && settingRow?.value) {
+        const val = settingRow.value as any;
+        const today = getTodayIST(0);
+        if (
+          val?.date === today &&
+          (val?.mode === 'open' || val?.mode === 'locked' || val?.mode === 'auto')
+        ) {
+          setAttendanceOverrideState(val.mode);
+          try {
+            localStorage.setItem(
+              ATTENDANCE_OVERRIDE_STORAGE_KEY,
+              JSON.stringify({ mode: val.mode, date: today })
+            );
+          } catch {
+            // ignore
+          }
+        }
+      }
+    };
+
+    window.addEventListener('focus', syncSettingOnFocus);
+    document.addEventListener('visibilitychange', syncSettingOnFocus);
+    return () => {
+      window.removeEventListener('focus', syncSettingOnFocus);
+      document.removeEventListener('visibilitychange', syncSettingOnFocus);
+    };
+  }, []);
+
+  // Toggle attendance form open/closed for tomorrow (manager control, persisted to Supabase)
+  const toggleSimulateLockedCutoff = async () => {
+    const tomorrow = getTomorrowIST(simulatedOffsetMinutes);
+    const effective = getEffectiveCutoffStatus(tomorrow, attendanceOverride, simulatedOffsetMinutes);
+    return setAttendanceOverride(effective.isLocked ? 'open' : 'locked');
   };
 
   /**
@@ -352,18 +557,12 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
    */
   const seedWeeklyMenuToSupabase = async () => {
     try {
-      const today = getTodayIST();
-      const currentDayName = getDayOfWeek(today);
+      const weekStart = getWeekStartMonday(getTodayIST());
       const days: DayOfWeek[] = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
-      const todayIdx = days.indexOf(currentDayName);
 
       const itemsToInsert = SEED_TEMPLATE_DISHES.map((item) => {
         const itemDayIdx = days.indexOf(item.day_of_week);
-        let diffDays = itemDayIdx - todayIdx;
-        if (diffDays < 0) diffDays += 7;
-        const d = new Date(today);
-        d.setDate(d.getDate() + diffDays);
-        const dateStr = d.toISOString().split('T')[0];
+        const dateStr = addDays(weekStart, itemDayIdx >= 0 ? itemDayIdx : 0);
 
         return {
           dish_name: item.dish_name,
@@ -404,9 +603,13 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   ) => {
     if (!user) return { success: false, error: 'User is not authenticated' };
 
-    // Enforce Cutoff Rule: Only mess_manager can override past cutoff
-    const isLocked = isCutoffPassed(targetDate, simulatedOffsetMinutes);
-    if (isLocked && role !== 'mess_manager') {
+    // Enforce Cutoff Rule: Only mess_manager or an active manager 'open' override can submit past 8 PM IST
+    const effectiveCutoff = getEffectiveCutoffStatus(
+      targetDate,
+      attendanceOverride,
+      simulatedOffsetMinutes
+    );
+    if (effectiveCutoff.isLocked && role !== 'mess_manager') {
       return {
         success: false,
         error: `Attendance submissions for ${targetDate} are locked. The cutoff deadline was 8:00 PM IST on the day before.`,
@@ -637,10 +840,10 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       (m) => m.day_of_week === day && m.meal_type === mealType
     );
     return {
-      staples: matching.filter((m) => m.category === 'staple'),
-      sides: matching.filter((m) => m.category === 'side'),
-      extras: matching.filter(
-        (m) => m.category !== 'staple' && m.category !== 'side'
+      staples: deduplicateMenuItems(matching.filter((m) => m.category === 'staple')),
+      sides: deduplicateMenuItems(matching.filter((m) => m.category === 'side')),
+      extras: deduplicateMenuItems(
+        matching.filter((m) => m.category !== 'staple' && m.category !== 'side')
       ),
     };
   };
@@ -654,6 +857,8 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         supabaseHealth,
         simulatedOffsetMinutes,
         setSimulatedOffsetMinutes,
+        attendanceOverride,
+        setAttendanceOverride,
         toggleSimulateLockedCutoff,
         isLoading,
         supabaseMenuCount: menuItems.length,

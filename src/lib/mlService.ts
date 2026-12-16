@@ -2,16 +2,32 @@ import { DayOfWeek, MealPrepRequirement, MealType, MLPredictionResult } from '..
 
 const ML_API_URL = import.meta.env.VITE_ML_API_URL || '';
 
+export interface GetPredictionParams {
+  mealDate?: string;
+  mealType: MealType;
+  confirmedCount: number;
+  dayOfWeek?: DayOfWeek;
+}
+
 /**
- * Predicts turnout using the external FastAPI ML service, or falls back to
- * the required mock formula: predicted_turnout = confirmed_count * 0.9
+ * Synchronous fallback formula for the mock prediction model:
+ * predicted_turnout = round(confirmed_count * 0.9)
  */
-export async function predictMealTurnout(
-  mealType: MealType,
-  confirmedCount: number,
-  dayOfWeek?: DayOfWeek
+export function computeMockPredictedTurnout(confirmedCount: number): number {
+  if (confirmedCount <= 0) return 0;
+  return Math.round(confirmedCount * 0.9);
+}
+
+/**
+ * Service function returning predicted turnout and prep recommendations.
+ * Calls the external FastAPI ML service if VITE_ML_API_URL is configured,
+ * otherwise returns the standard mock: predicted_turnout = confirmed_count * 0.9.
+ */
+export async function getPrediction(
+  params: GetPredictionParams
 ): Promise<MLPredictionResult> {
-  // If confirmedCount is zero, predicted turnout is zero
+  const { mealDate, mealType, confirmedCount, dayOfWeek } = params;
+
   if (confirmedCount <= 0) {
     return {
       meal_type: mealType,
@@ -24,13 +40,13 @@ export async function predictMealTurnout(
     };
   }
 
-  // Attempt to call the Python FastAPI ML service if configured
   if (ML_API_URL) {
     try {
       const response = await fetch(`${ML_API_URL}/predict`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          meal_date: mealDate,
           confirmed_count: confirmedCount,
           meal_type: mealType,
           day_of_week: dayOfWeek || 'Monday',
@@ -40,41 +56,32 @@ export async function predictMealTurnout(
       if (response.ok) {
         const data = await response.json();
         const predicted = Math.round(data.predicted_turnout ?? confirmedCount * 0.9);
-        const buffer = Math.round(predicted * 1.03); // 3% safety buffer
-        const foodSavedKg = Math.max(0, (confirmedCount - predicted) * 0.45);
+        const recommendedServings = Math.round(
+          data.recommended_prep_servings ?? predicted
+        );
+        const wasteSavedKg = Math.max(0, (confirmedCount - predicted) * 0.45);
 
         return {
           meal_type: mealType,
           confirmed_count: confirmedCount,
           predicted_turnout: predicted,
           confidence_interval: [
-            Math.round(predicted * 0.96),
-            Math.round(predicted * 1.04),
+            Math.max(0, Math.round(predicted * 0.95)),
+            Math.round(predicted * 1.05),
           ],
-          predicted_waste_kg_without_prep_adjustment: Math.round(foodSavedKg * 10) / 10,
-          recommended_prep_servings: buffer,
+          predicted_waste_kg_without_prep_adjustment:
+            Math.round(wasteSavedKg * 10) / 10,
+          recommended_prep_servings: recommendedServings,
           is_ml_service_active: true,
         };
       }
     } catch {
-      // Graceful fallback to mock ML below
+      // Graceful fallback to mock below
     }
   }
 
-  // Standard Mock ML model: predicted_turnout = confirmed_count * 0.9
-  // Meal-specific nuance for realistic modeling while adhering to ~0.9 factor:
-  let factor = 0.90;
-  if (mealType === 'breakfast') factor = 0.88; // Early mornings have slightly higher absenteeism
-  if (mealType === 'snacks') factor = 0.85; // Snacks have optional attendance
-  if (mealType === 'lunch') factor = 0.92; // Lunch has strong hostel presence
-  if (mealType === 'dinner') factor = 0.89; // Dinner weekend outings
-
-  const predicted = Math.round(confirmedCount * factor);
-  // Kitchen prepares for predicted turnout + 3% contingency margin
-  const recommendedPrep = Math.round(predicted * 1.03);
-  
-  // Standard plate weight is ~450g (0.45 kg). 
-  // If kitchen prepared for all confirmed_count instead of ML predicted turnout, this is the waste avoided:
+  // Mock prediction model: predicted_turnout = confirmed_count * 0.9
+  const predicted = computeMockPredictedTurnout(confirmedCount);
   const wasteSavedKg = Math.max(0, (confirmedCount - predicted) * 0.45);
 
   return {
@@ -86,9 +93,20 @@ export async function predictMealTurnout(
       Math.round(predicted * 1.05),
     ],
     predicted_waste_kg_without_prep_adjustment: Math.round(wasteSavedKg * 10) / 10,
-    recommended_prep_servings: recommendedPrep,
+    recommended_prep_servings: predicted,
     is_ml_service_active: false,
   };
+}
+
+/**
+ * Backward-compatible alias for getPrediction()
+ */
+export async function predictMealTurnout(
+  mealType: MealType,
+  confirmedCount: number,
+  dayOfWeek?: DayOfWeek
+): Promise<MLPredictionResult> {
+  return getPrediction({ mealType, confirmedCount, dayOfWeek });
 }
 
 /**

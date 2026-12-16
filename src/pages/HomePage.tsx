@@ -2,8 +2,10 @@ import React from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useData } from '../context/DataContext';
+import { deduplicateMenuItems, deduplicateDishNames } from '../lib/menuUtils';
 import { ProtectedAction } from '../components/auth/ProtectedAction';
-import { formatFriendlyDate, getDayOfWeek, getTodayIST } from '../lib/istTime';
+import { formatFriendlyDate, getDayOfWeek } from '../lib/istTime';
+import { useCurrentISTDate } from '../hooks/useCurrentISTDate';
 import { MealType } from '../types';
 import {
   Utensils,
@@ -18,14 +20,14 @@ import {
   LogIn,
   Database,
   RefreshCw,
-  Sparkles
+  ClipboardEdit
 } from 'lucide-react';
 
 export const HomePage: React.FC = () => {
   const { user, profile, role, isAuthenticated, signOut } = useAuth();
   const { menuItems, isLoading, refreshData, supabaseHealth } = useData();
   const navigate = useNavigate();
-  const today = getTodayIST();
+  const today = useCurrentISTDate();
   const todayDay = getDayOfWeek(today);
 
   const displayName = profile?.full_name || (user?.user_metadata?.full_name as string) || user?.email?.split('@')[0] || 'User';
@@ -60,19 +62,33 @@ export const HomePage: React.FC = () => {
   ];
 
   const todayMeals = mealSessions.map((m) => {
-    // Find items for this meal type matching today's menu_date or today's day of week
-    const items = menuItems.filter(
-      (item) => item.meal_type === m.type && (item.menu_date === today || item.day_of_week === todayDay)
+    // 1. Try date-specific menu entries first
+    const dateSpecific = menuItems.filter(
+      (item) => item.meal_type === m.type && item.menu_date === today
     );
-    const staples = items.filter((i) => i.category === 'staple').map((i) => i.dish_name);
-    const sides = items.filter((i) => i.category === 'side').map((i) => i.dish_name);
+
+    // 2. Fall back to cyclical weekday entries only if no date-specific items exist
+    const rawItems = dateSpecific.length > 0
+      ? dateSpecific
+      : menuItems.filter(
+          (item) => item.meal_type === m.type && item.day_of_week === todayDay
+        );
+
+    // 3. Deduplicate across database entries to guarantee clean single-dish display
+    const distinctItems = deduplicateMenuItems(rawItems);
+    const staples = deduplicateDishNames(
+      distinctItems.filter((i) => i.category === 'staple').map((i) => i.dish_name)
+    );
+    const sides = deduplicateDishNames(
+      distinctItems.filter((i) => i.category === 'side').map((i) => i.dish_name)
+    );
 
     return {
       type: m.type,
       session: m.session,
       timing: m.timing,
       icon: m.icon,
-      itemsCount: items.length,
+      itemsCount: distinctItems.length,
       staple: staples.length > 0 ? staples.join(' / ') : 'None scheduled',
       side: sides.length > 0 ? sides.join(' & ') : 'None scheduled',
     };
@@ -80,57 +96,75 @@ export const HomePage: React.FC = () => {
 
   const totalDishesToday = todayMeals.reduce((acc, curr) => acc + curr.itemsCount, 0);
 
-  const featureTiles = [
-    {
-      title: "Mark Tomorrow's Attendance",
-      desc: 'Lock in your meal confirmation and pick 1 staple + 1 side before 8:00 PM IST.',
-      to: '/attendance',
-      badge: 'Daily Action',
-      icon: <CalendarCheck className="w-6 h-6 text-orange-600 dark:text-orange-400" />,
-      allowedRoles: ['hosteler', 'mess_manager'] as any,
-    },
-    {
-      title: 'View Weekly Menu',
-      desc: 'Browse the 7-day cyclical breakfast, lunch, snacks, and dinner meal plan.',
-      to: '/menu',
-      badge: 'Public & Students',
-      icon: <Utensils className="w-6 h-6 text-orange-600 dark:text-orange-400" />,
-      allowedRoles: undefined,
-    },
-    {
-      title: 'My History & Impact',
-      desc: 'Track past meal confirmations and see how many kilograms of food waste you prevented.',
-      to: '/history',
-      badge: 'Personal Stats',
-      icon: <History className="w-6 h-6 text-orange-600 dark:text-orange-400" />,
-      allowedRoles: ['hosteler', 'mess_manager'] as any,
-    },
-    {
-      title: 'Kitchen Dashboard',
-      desc: 'Review confirmed counts, ML turnout predictions, and raw kitchen prep quantities.',
-      to: '/dashboard',
-      badge: 'Manager Only',
-      icon: <LayoutDashboard className="w-6 h-6 text-orange-600 dark:text-orange-400" />,
-      allowedRoles: ['mess_manager'] as any,
-    },
-  ];
+  const isManager = role === 'mess_manager';
+
+  const featureTiles = isManager
+    ? [
+        {
+          title: 'View Weekly Menu',
+          desc: 'Browse the 7-day cyclical breakfast, lunch, snacks, and dinner meal plan.',
+          to: '/menu',
+          badge: 'Weekly Schedule',
+          icon: <Utensils className="w-6 h-6 text-orange-600 dark:text-orange-400" />,
+          allowedRoles: undefined,
+        },
+        {
+          title: 'Kitchen Dashboard',
+          desc: 'Review confirmed counts, ML turnout predictions, and raw kitchen prep quantities.',
+          to: '/dashboard',
+          badge: 'Manager Only',
+          icon: <LayoutDashboard className="w-6 h-6 text-orange-600 dark:text-orange-400" />,
+          allowedRoles: ['mess_manager'] as any,
+        },
+        {
+          title: 'Menu Editor',
+          desc: 'Add, edit, delete, or copy weekly staples and sides directly in the mess schedule.',
+          to: '/admin/menu',
+          badge: 'Manager Only',
+          icon: <ClipboardEdit className="w-6 h-6 text-orange-600 dark:text-orange-400" />,
+          allowedRoles: ['mess_manager'] as any,
+        },
+      ]
+    : [
+        {
+          title: "Mark Tomorrow's Attendance",
+          desc: 'Lock in your meal confirmation and pick 1 staple + 1 side before 8:00 PM IST.',
+          to: '/attendance',
+          badge: 'Daily Action',
+          icon: <CalendarCheck className="w-6 h-6 text-orange-600 dark:text-orange-400" />,
+          allowedRoles: ['hosteler'] as any,
+        },
+        {
+          title: 'View Weekly Menu',
+          desc: 'Browse the 7-day cyclical breakfast, lunch, snacks, and dinner meal plan.',
+          to: '/menu',
+          badge: 'Public & Students',
+          icon: <Utensils className="w-6 h-6 text-orange-600 dark:text-orange-400" />,
+          allowedRoles: undefined,
+        },
+        {
+          title: 'My History & Impact',
+          desc: 'Track past meal confirmations and see how many kilograms of food waste you prevented.',
+          to: '/history',
+          badge: 'Personal Stats',
+          icon: <History className="w-6 h-6 text-orange-600 dark:text-orange-400" />,
+          allowedRoles: ['hosteler'] as any,
+        },
+        {
+          title: 'Kitchen Dashboard',
+          desc: 'Review confirmed counts, ML turnout predictions, and raw kitchen prep quantities.',
+          to: '/dashboard',
+          badge: 'Manager Only',
+          icon: <LayoutDashboard className="w-6 h-6 text-orange-600 dark:text-orange-400" />,
+          allowedRoles: ['mess_manager'] as any,
+        },
+      ];
 
   return (
-    <div className="space-y-8">
-      {/* Brand Badge - displayed once user enters the app */}
-      <div className="flex items-center justify-between">
-        <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-orange-50 dark:bg-orange-950/60 border border-orange-200 dark:border-orange-900 text-xs font-semibold text-orange-700 dark:text-orange-400">
-          <Sparkles className="w-3.5 h-3.5" />
-          <span>Hostel Mess Management & Food Waste Reduction</span>
-        </div>
-        <div className="text-xs text-slate-500 dark:text-slate-400 font-medium">
-          Day D-1 Cutoff: <span className="font-mono text-orange-600 dark:text-orange-400 font-bold">8:00 PM IST</span>
-        </div>
-      </div>
-
+    <div className="relative space-y-8">
       {/* Session State Banner */}
       {!isAuthenticated ? (
-        <div className="bg-amber-500/10 border border-amber-500/30 rounded-2xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
+        <div className="relative z-10 bg-amber-500/10 border border-amber-500/30 rounded-2xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
           <div className="flex items-center gap-2.5 text-amber-900 dark:text-amber-200">
             <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
             <span>
@@ -146,7 +180,7 @@ export const HomePage: React.FC = () => {
           </button>
         </div>
       ) : (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs shadow-xs">
+        <div className="relative z-10 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs shadow-xs">
           <div className="flex items-center gap-2.5">
             <div className="w-7 h-7 rounded-full bg-orange-600 text-white flex items-center justify-center font-bold text-xs">
               {role === 'mess_manager' ? 'M' : 'H'}
@@ -170,7 +204,7 @@ export const HomePage: React.FC = () => {
       )}
 
       {/* Feature Tiles Grid (All wrapped in ProtectedAction) */}
-      <div>
+      <div className="relative z-10">
         <div className="flex items-center justify-between mb-4">
           <div>
             <h2 className="text-lg font-bold text-slate-900 dark:text-white">
@@ -182,7 +216,7 @@ export const HomePage: React.FC = () => {
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className={`grid grid-cols-1 sm:grid-cols-2 ${isManager ? 'lg:grid-cols-3' : 'lg:grid-cols-4'} gap-4`}>
           {featureTiles.map((tile) => (
             <ProtectedAction
               key={tile.to}
@@ -222,7 +256,7 @@ export const HomePage: React.FC = () => {
       </div>
 
       {/* Today's Menu Preview (Fetched directly from Supabase project) */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-xs">
+      <div className="relative z-10 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-xs">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100 dark:border-slate-800">
           <div>
             <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-orange-600 dark:text-orange-400">

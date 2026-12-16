@@ -1,7 +1,7 @@
 import React from 'react';
 import { useNavigate } from 'react-router-dom';
 import { HostelerView } from '../components/HostelerView';
-import { ArrowLeft, CalendarCheck } from 'lucide-react';
+import { ArrowLeft } from 'lucide-react';
 
 export const AttendancePage: React.FC = () => {
   const navigate = useNavigate();
@@ -16,10 +16,6 @@ export const AttendancePage: React.FC = () => {
           <ArrowLeft className="w-4 h-4" />
           <span>Back to Home</span>
         </button>
-        <div className="flex items-center gap-2 text-xs text-orange-600 dark:text-orange-400 font-semibold">
-          <CalendarCheck className="w-4 h-4" />
-          <span>Daily Hosteler Portal</span>
-        </div>
       </div>
 
       <HostelerView />

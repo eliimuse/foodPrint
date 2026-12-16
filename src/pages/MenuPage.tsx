@@ -18,7 +18,7 @@ export const MenuPage: React.FC = () => {
         </button>
         <div className="flex items-center gap-2 text-xs text-orange-600 dark:text-orange-400 font-semibold">
           <Utensils className="w-4 h-4" />
-          <span>7-Day Cyclical Menu</span>
+          <span>Weekly Menu</span>
         </div>
       </div>
 
