@@ -4,7 +4,7 @@ import { useAuth } from '../context/AuthContext';
 import { useData } from '../context/DataContext';
 import { deduplicateMenuItems, deduplicateDishNames } from '../lib/menuUtils';
 import { ProtectedAction } from '../components/auth/ProtectedAction';
-import { formatFriendlyDate, getDayOfWeek } from '../lib/istTime';
+import { formatFriendlyDate, getDayOfWeek, getTomorrowIST } from '../lib/istTime';
 import { useCurrentISTDate } from '../hooks/useCurrentISTDate';
 import { MealType } from '../types';
 import {
@@ -18,17 +18,17 @@ import {
   ArrowRight,
   ShieldAlert,
   LogIn,
-  Database,
   RefreshCw,
   ClipboardEdit
 } from 'lucide-react';
 
 export const HomePage: React.FC = () => {
   const { user, profile, role, isAuthenticated, signOut } = useAuth();
-  const { menuItems, isLoading, refreshData, supabaseHealth } = useData();
+  const { menuItems, attendanceRecords, simulatedOffsetMinutes, isLoading, refreshData } = useData();
   const navigate = useNavigate();
   const today = useCurrentISTDate();
   const todayDay = getDayOfWeek(today);
+  const tomorrow = getTomorrowIST(simulatedOffsetMinutes);
 
   const displayName = profile?.full_name || (user?.user_metadata?.full_name as string) || user?.email?.split('@')[0] || 'User';
   const displayRoom = profile?.room_number || profile?.room_no || (user?.user_metadata?.room_no as string) || (role === 'mess_manager' ? 'Mess Office' : 'Room Allocated');
@@ -98,6 +98,13 @@ export const HomePage: React.FC = () => {
 
   const isManager = role === 'mess_manager';
 
+  const tomorrowAttendance =
+    isAuthenticated && user?.id && !isManager
+      ? attendanceRecords.filter((r) => r.user_id === user.id && r.target_date === tomorrow)
+      : [];
+  const hasMarkedTomorrow = tomorrowAttendance.length > 0;
+  const tomorrowAttendingCount = tomorrowAttendance.filter((r) => r.attending).length;
+
   const featureTiles = isManager
     ? [
         {
@@ -127,10 +134,15 @@ export const HomePage: React.FC = () => {
       ]
     : [
         {
-          title: "Mark Tomorrow's Attendance",
-          desc: 'Lock in your meal confirmation and pick 1 staple + 1 side before 8:00 PM IST.',
+          title: hasMarkedTomorrow ? "Tomorrow's Attendance Marked" : "Mark Tomorrow's Attendance",
+          desc: hasMarkedTomorrow
+            ? tomorrowAttendingCount > 0
+              ? `Saved ${tomorrowAttendingCount} of 4 meals for ${formatFriendlyDate(tomorrow)}. Open to review or edit.`
+              : `Marked as not eating tomorrow (${formatFriendlyDate(tomorrow)}). Open to review or edit.`
+            : 'Lock in your meal confirmation and pick 1 staple + 1 side before 8:00 PM IST.',
           to: '/attendance',
-          badge: 'Daily Action',
+          badge: hasMarkedTomorrow ? 'Marked' : 'Daily Action',
+          cta: hasMarkedTomorrow ? 'View / Update' : 'Access Feature',
           icon: <CalendarCheck className="w-6 h-6 text-orange-600 dark:text-orange-400" />,
           allowedRoles: ['hosteler'] as any,
         },
@@ -230,7 +242,9 @@ export const HomePage: React.FC = () => {
                     {tile.icon}
                   </div>
                   <span className={`text-[10px] font-semibold px-2 py-0.5 rounded ${
-                    tile.badge === 'Manager Only'
+                    tile.badge === 'Marked'
+                      ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900'
+                      : tile.badge === 'Manager Only'
                       ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-900'
                       : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                   }`}>
@@ -247,7 +261,7 @@ export const HomePage: React.FC = () => {
               </div>
 
               <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs font-semibold text-orange-600 dark:text-orange-400">
-                <span>Access Feature</span>
+                <span>{(tile as any).cta || 'Access Feature'}</span>
                 <ArrowRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-1" />
               </div>
             </ProtectedAction>
@@ -262,10 +276,6 @@ export const HomePage: React.FC = () => {
             <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-orange-600 dark:text-orange-400">
               <Utensils className="w-3.5 h-3.5" />
               <span>Mess Daily Board</span>
-              <span className="inline-flex items-center gap-1 font-mono text-[10px] text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/50 px-2 py-0.5 rounded-full border border-emerald-200 dark:border-emerald-900">
-                <Database className="w-2.5 h-2.5" />
-                <span>Supabase Live</span>
-              </span>
             </div>
             <h2 className="text-base font-bold text-slate-900 dark:text-white mt-0.5">
               Today's Menu Preview · {todayDay}, {formatFriendlyDate(today)}

@@ -86,8 +86,43 @@ function formatISTTimestamp(isoString: string): string {
   }
 }
 
+function getAttendanceCacheKey(userId: string, mealDate: string): string {
+  return `foodprint_saved_att_v1_${userId}_${mealDate}`;
+}
+
+function readAttendanceCache(userId: string, mealDate: string): AttendanceRowRecord[] | null {
+  try {
+    const raw = localStorage.getItem(getAttendanceCacheKey(userId, mealDate));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeAttendanceCache(userId: string, mealDate: string, records: AttendanceRowRecord[]): void {
+  try {
+    if (records.length > 0) {
+      localStorage.setItem(getAttendanceCacheKey(userId, mealDate), JSON.stringify(records));
+    } else {
+      localStorage.removeItem(getAttendanceCacheKey(userId, mealDate));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function getLatestSavedTimestamp(records: AttendanceRowRecord[]): string | null {
+  if (!records.length) return null;
+  return records.reduce((latest, rec) => {
+    if (!rec.submitted_at) return latest;
+    return !latest || rec.submitted_at > latest ? rec.submitted_at : latest;
+  }, '');
+}
+
 export const HostelerView: React.FC = () => {
-  const { user } = useAuth();
+  const { user, loading: authLoading } = useAuth();
   const { simulatedOffsetMinutes, attendanceOverride, refreshData } = useData();
   const refreshDataRef = useRef(refreshData);
   refreshDataRef.current = refreshData;
@@ -140,10 +175,15 @@ export const HostelerView: React.FC = () => {
   // Submission & confirmation summary states
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [hasUnsavedEdits, setHasUnsavedEdits] = useState<boolean>(false);
+  const hasUnsavedEditsRef = useRef<boolean>(false);
+  hasUnsavedEditsRef.current = hasUnsavedEdits;
+
   const [confirmationSummary, setConfirmationSummary] = useState<{
     records: AttendanceRowRecord[];
     savedAt: string;
     eatingTomorrow: boolean;
+    justSubmitted: boolean;
   } | null>(null);
 
   const summaryRef = useRef<HTMLDivElement | null>(null);
@@ -167,84 +207,158 @@ export const HostelerView: React.FC = () => {
     return map;
   }, [tomorrowMenu]);
 
-  // Load tomorrow's menu_items and existing attendance rows from Supabase
-  const loadTomorrowData = useCallback(async () => {
-    if (!user?.id) return;
-    setIsLoadingData(true);
-    setLoadError(null);
+  // Apply fetched or cached records + menu into form & remembered summary state
+  const hydrateFromRecords = useCallback(
+    (fetchedMenu: MenuItem[], fetchedAtt: AttendanceRowRecord[], preserveJustSubmitted = false) => {
+      setTomorrowMenu(fetchedMenu);
+      setSavedRecords(fetchedAtt);
 
-    const [menuRes, attRes] = await Promise.all([
-      fetchMenuItemsForDate(tomorrow),
-      fetchUserAttendanceForDate(user.id, tomorrow),
-    ]);
+      const existingByMeal = new Map<MealType, AttendanceRowRecord>();
+      fetchedAtt.forEach((rec) => existingByMeal.set(rec.meal_type, rec));
 
-    if (menuRes.error || attRes.error) {
-      setLoadError(menuRes.error || attRes.error || 'Failed to load attendance data.');
-    }
+      const hasSavedSubmission = fetchedAtt.length > 0;
+      const anySavedAttending = fetchedAtt.some((rec) => rec.is_attending);
 
-    const fetchedMenu = menuRes.items;
-    const fetchedAtt = attRes.records;
-    setTomorrowMenu(fetchedMenu);
-    setSavedRecords(fetchedAtt);
+      setEatingTomorrow(hasSavedSubmission ? anySavedAttending : true);
 
-    // Build initial form state from saved rows (if any) or sensible defaults from tomorrow's menu
-    const existingByMeal = new Map<MealType, AttendanceRowRecord>();
-    fetchedAtt.forEach((rec) => existingByMeal.set(rec.meal_type, rec));
+      const nextForms: Record<MealType, MealFormState> = {
+        breakfast: { attending: true, stapleId: '', sideId: '' },
+        lunch: { attending: true, stapleId: '', sideId: '' },
+        snacks: { attending: true, stapleId: '', sideId: '' },
+        dinner: { attending: true, stapleId: '', sideId: '' },
+      };
 
-    const hasSavedSubmission = fetchedAtt.length > 0;
-    const anySavedAttending = fetchedAtt.some((rec) => rec.is_attending);
+      for (const mealType of MEAL_ORDER) {
+        const { staples, sides } = getMealDropdownOptions(fetchedMenu, mealType);
+        const saved = existingByMeal.get(mealType);
 
-    setEatingTomorrow(hasSavedSubmission ? anySavedAttending : true);
+        const defaultStapleId = staples[0]?.id || '';
+        const defaultSideId = sides[0]?.id || '';
 
-    const nextForms: Record<MealType, MealFormState> = {
-      breakfast: { attending: true, stapleId: '', sideId: '' },
-      lunch: { attending: true, stapleId: '', sideId: '' },
-      snacks: { attending: true, stapleId: '', sideId: '' },
-      dinner: { attending: true, stapleId: '', sideId: '' },
-    };
+        if (saved) {
+          const matchedStapleById = saved.staple_item_id
+            ? staples.find((s) => s.id === saved.staple_item_id)
+            : undefined;
+          const matchedStapleByName =
+            !matchedStapleById && saved.staple_name
+              ? staples.find(
+                  (s) => s.dish_name.trim().toLowerCase() === saved.staple_name!.trim().toLowerCase()
+                )
+              : undefined;
 
-    for (const mealType of MEAL_ORDER) {
-      const { staples, sides } = getMealDropdownOptions(fetchedMenu, mealType);
-      const saved = existingByMeal.get(mealType);
+          const matchedSideById = saved.side_item_id
+            ? sides.find((s) => s.id === saved.side_item_id)
+            : undefined;
+          const matchedSideByName =
+            !matchedSideById && saved.side_name
+              ? sides.find(
+                  (s) => s.dish_name.trim().toLowerCase() === saved.side_name!.trim().toLowerCase()
+                )
+              : undefined;
 
-      const defaultStapleId = staples[0]?.id || '';
-      const defaultSideId = sides[0]?.id || '';
-
-      if (saved) {
-        const validSavedStaple =
-          saved.staple_item_id && staples.some((s) => s.id === saved.staple_item_id)
-            ? saved.staple_item_id
-            : defaultStapleId;
-        const validSavedSide =
-          saved.side_item_id && sides.some((s) => s.id === saved.side_item_id)
-            ? saved.side_item_id
-            : defaultSideId;
-
-        nextForms[mealType] = {
-          attending: saved.is_attending,
-          stapleId: validSavedStaple,
-          sideId: validSavedSide,
-        };
-      } else {
-        nextForms[mealType] = {
-          attending: true,
-          stapleId: defaultStapleId,
-          sideId: defaultSideId,
-        };
+          nextForms[mealType] = {
+            attending: saved.is_attending,
+            stapleId: matchedStapleById?.id || matchedStapleByName?.id || defaultStapleId,
+            sideId: matchedSideById?.id || matchedSideByName?.id || defaultSideId,
+          };
+        } else {
+          nextForms[mealType] = {
+            attending: true,
+            stapleId: defaultStapleId,
+            sideId: defaultSideId,
+          };
+        }
       }
-    }
 
-    setMealForms(nextForms);
-    setIsLoadingData(false);
-  }, [tomorrow, user?.id]);
+      setMealForms(nextForms);
+      setHasUnsavedEdits(false);
+
+      if (hasSavedSubmission) {
+        const latestAt = getLatestSavedTimestamp(fetchedAtt) || new Date().toISOString();
+        setConfirmationSummary((prev) => ({
+          records: fetchedAtt,
+          savedAt: latestAt,
+          eatingTomorrow: anySavedAttending,
+          justSubmitted: preserveJustSubmitted ? Boolean(prev?.justSubmitted) : false,
+        }));
+      } else {
+        setConfirmationSummary(null);
+      }
+    },
+    []
+  );
+
+  // Load tomorrow's menu_items and existing attendance rows from Supabase
+  const loadTomorrowData = useCallback(
+    async (silent = false) => {
+      if (!user?.id) {
+        if (!authLoading) {
+          setIsLoadingData(false);
+        }
+        return;
+      }
+
+      if (!silent) {
+        setIsLoadingData(true);
+      }
+      setLoadError(null);
+
+      // Warm hydrate from local cache immediately if available while fetching live Supabase data
+      const cachedAtt = !silent ? readAttendanceCache(user.id, tomorrow) : null;
+      if (cachedAtt && cachedAtt.length > 0) {
+        hydrateFromRecords(tomorrowMenu, cachedAtt);
+      }
+
+      const [menuRes, attRes] = await Promise.all([
+        fetchMenuItemsForDate(tomorrow),
+        fetchUserAttendanceForDate(user.id, tomorrow),
+      ]);
+
+      if (menuRes.error || attRes.error) {
+        setLoadError(menuRes.error || attRes.error || 'Failed to load attendance data.');
+      }
+
+      const fetchedMenu = menuRes.items;
+      const fetchedAtt = attRes.records;
+
+      if (!attRes.error) {
+        writeAttendanceCache(user.id, tomorrow, fetchedAtt);
+        hydrateFromRecords(fetchedMenu, fetchedAtt);
+      } else if (cachedAtt && cachedAtt.length > 0) {
+        hydrateFromRecords(fetchedMenu, cachedAtt);
+      } else {
+        setTomorrowMenu(fetchedMenu);
+      }
+
+      setIsLoadingData(false);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [tomorrow, user?.id, authLoading, hydrateFromRecords]
+  );
 
   useEffect(() => {
     loadTomorrowData();
   }, [loadTomorrowData]);
 
+  // Re-sync saved attendance when returning to tab if there are no unsaved edits
+  useEffect(() => {
+    const syncOnFocus = () => {
+      if (document.visibilityState === 'visible' && !hasUnsavedEditsRef.current) {
+        loadTomorrowData(true);
+      }
+    };
+    window.addEventListener('focus', syncOnFocus);
+    document.addEventListener('visibilitychange', syncOnFocus);
+    return () => {
+      window.removeEventListener('focus', syncOnFocus);
+      document.removeEventListener('visibilitychange', syncOnFocus);
+    };
+  }, [loadTomorrowData]);
+
   const handleMasterToggle = (willEat: boolean) => {
     if (isReadOnly) return;
     setSubmitError(null);
+    setHasUnsavedEdits(true);
     setEatingTomorrow(willEat);
 
     if (willEat) {
@@ -269,6 +383,7 @@ export const HostelerView: React.FC = () => {
   const handleMealToggle = (mealType: MealType) => {
     if (isReadOnly || !eatingTomorrow) return;
     setSubmitError(null);
+    setHasUnsavedEdits(true);
     setMealForms((prev) => {
       const nextAttending = !prev[mealType].attending;
       return {
@@ -292,6 +407,7 @@ export const HostelerView: React.FC = () => {
   ) => {
     if (isReadOnly) return;
     setSubmitError(null);
+    setHasUnsavedEdits(true);
     setMealForms((prev) => ({
       ...prev,
       [mealType]: {
@@ -363,12 +479,15 @@ export const HostelerView: React.FC = () => {
           }));
 
     const effectiveEating = persistedRecords.some((rec) => rec.is_attending);
+    writeAttendanceCache(user.id, tomorrow, persistedRecords);
     setSavedRecords(persistedRecords);
     setEatingTomorrow(effectiveEating);
+    setHasUnsavedEdits(false);
     setConfirmationSummary({
       records: persistedRecords,
-      savedAt: persistedRecords[0]?.submitted_at || submittedAt,
+      savedAt: getLatestSavedTimestamp(persistedRecords) || submittedAt,
       eatingTomorrow: effectiveEating,
+      justSubmitted: true,
     });
 
     // Keep global context synchronized for other pages
@@ -383,7 +502,7 @@ export const HostelerView: React.FC = () => {
     ? MEAL_ORDER.filter((m) => mealForms[m].attending).length
     : 0;
 
-  const lastSavedAt = savedRecords[0]?.submitted_at || null;
+  const lastSavedAt = getLatestSavedTimestamp(savedRecords);
 
   return (
     <div className="space-y-6">
@@ -506,7 +625,7 @@ export const HostelerView: React.FC = () => {
           </div>
           <button
             type="button"
-            onClick={loadTomorrowData}
+            onClick={() => loadTomorrowData(false)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 font-semibold hover:bg-amber-100/60 dark:hover:bg-amber-900/40 transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <RefreshCw className="w-3.5 h-3.5" />
@@ -515,7 +634,7 @@ export const HostelerView: React.FC = () => {
         </div>
       )}
 
-      {/* Confirmation Summary (shown right after saving) */}
+      {/* Confirmation Summary (shown right after saving AND remembered across reloads) */}
       {confirmationSummary && (
         <section
           ref={summaryRef}
@@ -527,11 +646,17 @@ export const HostelerView: React.FC = () => {
               <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
               <div>
                 <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                  Attendance confirmed for {formatFriendlyDate(tomorrow)}
+                  {confirmationSummary.justSubmitted
+                    ? `Attendance confirmed for ${formatFriendlyDate(tomorrow)}`
+                    : `Saved attendance for ${formatFriendlyDate(tomorrow)}`}
                 </h2>
                 <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5 font-mono tabular-nums">
                   Saved at {formatISTTimestamp(confirmationSummary.savedAt)}
-                  {!isReadOnly ? ' · You can still edit below until 8:00 PM IST' : ''}
+                  {hasUnsavedEdits
+                    ? ' · Unsaved changes below — click Update Attendance to apply'
+                    : !isReadOnly
+                    ? ' · You can still edit below'
+                    : ''}
                 </p>
               </div>
             </div>
@@ -555,6 +680,9 @@ export const HostelerView: React.FC = () => {
                   (r) => r.meal_type === meal.type
                 );
                 const isGoing = Boolean(rec?.is_attending);
+                const includedNames = mealOptions[meal.type].includedSides.map(
+                  (d) => d.dish_name
+                );
                 const stapleLabel =
                   rec?.staple_name ||
                   (rec?.staple_item_id ? dishNameById.get(rec.staple_item_id) : null) ||
@@ -589,6 +717,12 @@ export const HostelerView: React.FC = () => {
                           <span className="text-slate-400 dark:text-slate-500">Staple:</span>{' '}
                           {stapleLabel}
                         </p>
+                        {includedNames.length > 0 && (
+                          <p className="truncate">
+                            <span className="text-slate-400 dark:text-slate-500">Must-have:</span>{' '}
+                            {includedNames.join(', ')}
+                          </p>
+                        )}
                         <p className="truncate">
                           <span className="text-slate-400 dark:text-slate-500">Side:</span>{' '}
                           {sideLabel}
@@ -685,7 +819,7 @@ export const HostelerView: React.FC = () => {
             <section aria-label="Meal selections for tomorrow" className="grid grid-cols-1 md:grid-cols-2 gap-5">
               {MEALS_META.map((meal) => {
                 const form = mealForms[meal.type];
-                const { staples, sides } = mealOptions[meal.type];
+                const { staples, sides, includedSides } = mealOptions[meal.type];
                 const isAttending = form.attending;
 
                 return (
@@ -750,6 +884,21 @@ export const HostelerView: React.FC = () => {
                     {/* Dropdowns when attending is ON */}
                     {isAttending ? (
                       <div className="mt-4 space-y-4">
+                        {/* Must-have staples/sides automatically included in Lunch / Dinner */}
+                        {includedSides.length > 0 && (
+                          <div className="rounded-lg border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/25 px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-emerald-800 dark:text-emerald-300 font-medium">
+                              Must-have (included):{' '}
+                              <strong className="font-semibold">
+                                {includedSides.map((d) => d.dish_name).join(' & ')}
+                              </strong>
+                            </span>
+                            <span className="text-[11px] text-emerald-700/80 dark:text-emerald-400/80">
+                              Served to all
+                            </span>
+                          </div>
+                        )}
+
                         {/* Staple Select */}
                         <div>
                           <label
@@ -807,7 +956,11 @@ export const HostelerView: React.FC = () => {
                               className="w-full appearance-none rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 pl-3.5 pr-9 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500/30 focus:border-orange-500 disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
                             >
                               {sides.length === 0 ? (
-                                <option value="">No side published for tomorrow</option>
+                                <option value="">
+                                  {includedSides.length > 0
+                                    ? 'Only must-have sides included for tomorrow'
+                                    : 'No side published for tomorrow'}
+                                </option>
                               ) : (
                                 sides.map((item) => (
                                   <option key={item.id} value={item.id}>

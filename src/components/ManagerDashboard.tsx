@@ -19,6 +19,7 @@ import {
   fetchRegisteredHostelerCount,
   saveConsumptionLog,
 } from '../lib/dashboardService';
+import { isMustHaveSideDish } from '../lib/attendanceService';
 import { MealType, MenuItem, MLPredictionResult } from '../types';
 import {
   Users,
@@ -270,6 +271,7 @@ export const ManagerDashboard: React.FC = () => {
     dishName: string;
     category: 'staple' | 'side' | 'other';
     isVeg: boolean;
+    isMustHave: boolean;
     confirmedCount: number;
     predictedCount: number;
     gramsPerPerson: number;
@@ -288,6 +290,7 @@ export const ManagerDashboard: React.FC = () => {
         dishName: string;
         category: 'staple' | 'side' | 'other';
         isVeg: boolean;
+        isMustHave: boolean;
         confirmedCount: number;
       }
     >();
@@ -301,13 +304,15 @@ export const ManagerDashboard: React.FC = () => {
           : item.category === 'side'
           ? 'side'
           : 'other';
+      const mustHave = isMustHaveSideDish(item.dish_name, selectedMeal);
 
       dishMap.set(item.id, {
         id: item.id,
         dishName: item.dish_name,
         category: cat,
         isVeg: item.is_veg,
-        confirmedCount: 0,
+        isMustHave: mustHave,
+        confirmedCount: mustHave ? confirmedHeadcount : 0,
       });
     }
 
@@ -318,13 +323,16 @@ export const ManagerDashboard: React.FC = () => {
       if (row.staple_item_id) {
         const existing = dishMap.get(row.staple_item_id);
         if (existing) {
-          existing.confirmedCount += 1;
+          if (!existing.isMustHave) {
+            existing.confirmedCount += 1;
+          }
         } else {
           dishMap.set(row.staple_item_id, {
             id: row.staple_item_id,
             dishName: row.staple_name || 'Selected Staple',
             category: 'staple',
             isVeg: true,
+            isMustHave: false,
             confirmedCount: 1,
           });
         }
@@ -333,14 +341,19 @@ export const ManagerDashboard: React.FC = () => {
       if (row.side_item_id) {
         const existing = dishMap.get(row.side_item_id);
         if (existing) {
-          existing.confirmedCount += 1;
+          if (!existing.isMustHave) {
+            existing.confirmedCount += 1;
+          }
         } else {
+          const name = row.side_name || 'Selected Side';
+          const mustHave = isMustHaveSideDish(name, selectedMeal);
           dishMap.set(row.side_item_id, {
             id: row.side_item_id,
-            dishName: row.side_name || 'Selected Side',
+            dishName: name,
             category: 'side',
             isVeg: true,
-            confirmedCount: 1,
+            isMustHave: mustHave,
+            confirmedCount: mustHave ? confirmedHeadcount : 1,
           });
         }
       }
@@ -978,6 +991,7 @@ export const ManagerDashboard: React.FC = () => {
                       <span>{row.dishName}</span>
                       <span className="ml-2 text-[11px] font-normal text-slate-400 dark:text-slate-500">
                         · {row.isVeg ? 'Veg' : 'Non-Veg'}
+                        {row.isMustHave ? ' · Must-have (All)' : ''}
                       </span>
                     </td>
                     <td className="px-5 py-3.5 capitalize text-slate-600 dark:text-slate-400">

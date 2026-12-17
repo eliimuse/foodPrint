@@ -424,7 +424,8 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         .from('attendance')
         .select(
           'id, user_id, meal_date, meal_type, is_attending, staple_item_id, side_item_id, submitted_at, staple:staple_item_id(id, dish_name), side:side_item_id(id, dish_name)'
-        );
+        )
+        .order('meal_date', { ascending: false });
       if (!err1 && att1) {
         attData = att1;
       } else {

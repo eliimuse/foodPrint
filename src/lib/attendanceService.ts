@@ -134,14 +134,30 @@ export async function fetchMenuItemsForDate(
 }
 
 /**
- * Group a date's menu items into staple and side dropdown options for each meal_type.
+ * Dal and Sabji are standard "must-have" accompaniments for Lunch and Dinner—
+ * every attending hosteler gets them automatically, so they should not be
+ * offered as mutually exclusive dropdown choices.
+ */
+export function isMustHaveSideDish(dishName: string, mealType: MealType): boolean {
+  if (mealType !== 'lunch' && mealType !== 'dinner') return false;
+  const normalized = dishName
+    .trim()
+    .toLowerCase()
+    .replace(/\s*\((veg|non-veg)\)\s*$/i, '')
+    .replace(/\s+/g, ' ');
+  return normalized === 'dal' || normalized === 'sabji';
+}
+
+/**
+ * Group a date's menu items into staple, selectable side, and must-have included
+ * accompaniments for each meal_type.
  * If a meal has no items explicitly tagged category='side' (e.g. snacks with 'beverage'),
  * falls back to non-staple items so the hosteler can still pick an accompaniment.
  */
 export function getMealDropdownOptions(
   items: MenuItem[],
   mealType: MealType
-): { staples: MenuItem[]; sides: MenuItem[] } {
+): { staples: MenuItem[]; sides: MenuItem[]; includedSides: MenuItem[] } {
   const mealItems = items.filter((item) => item.meal_type === mealType);
   const staples = deduplicateMenuItems(
     mealItems.filter((item) => item.category === 'staple')
@@ -153,9 +169,18 @@ export function getMealDropdownOptions(
     mealItems.filter((item) => item.category !== 'staple')
   );
 
+  const rawSides = explicitSides.length > 0 ? explicitSides : fallbackSides;
+  const includedSides = rawSides.filter((item) =>
+    isMustHaveSideDish(item.dish_name, mealType)
+  );
+  const optionalSides = rawSides.filter(
+    (item) => !isMustHaveSideDish(item.dish_name, mealType)
+  );
+
   return {
     staples,
-    sides: explicitSides.length > 0 ? explicitSides : fallbackSides,
+    sides: optionalSides,
+    includedSides,
   };
 }
 
